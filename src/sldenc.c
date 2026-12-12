@@ -195,19 +195,100 @@ int tableconv(short n)
 	}
 }
 
+
+/* ---- fast encoder ----
+ * tableconv()/tableconv2() each walk up to 15 comparisons per sample, and
+ * both classify the same delta.  Precompute their combined result for all
+ * 65536 possible delta values once at startup; encoding a sample then
+ * costs one table lookup.
+ *
+ * sigma is kept as uint16_t bit patterns: the original code computed
+ * delta = (short)(sample - sigma) and sigma = (short)(sigma + step),
+ * i.e. arithmetic modulo 65536 (chkrng() is the identity on short input,
+ * so it never actually clamps).  Unsigned arithmetic reproduces that
+ * wrap-around exactly, with defined behaviour.  Output is bit-identical.
+ */
+typedef struct {
+	signed short step;
+	unsigned char code;
+	unsigned char reserved;
+} SldEntry;
+
+static SldEntry sld_table[65536];
+
+static void build_sld_table(void)
+{
+	int i;
+	for(i = 0; i < 65536; i++){
+		int delta = (i < 32768) ? i : i - 65536;
+		sld_table[i].step = (signed short)tableconv((short)delta);
+		sld_table[i].code = (unsigned char)tableconv2((short)delta);
+		sld_table[i].reserved = 0;
+	}
+}
+
+static void encode_samples(const signed short *restrict input,
+			   unsigned char *restrict output,
+			   sf_count_t frames, int channels)
+{
+	sf_count_t cnt;
+	const signed short *p = input;
+	unsigned char *o = output;
+
+	if(channels == 2){
+		uint16_t sigma0 = 0, sigma1 = 0;
+		for(cnt = 0; cnt < frames; cnt++){
+			const SldEntry *e0 = &sld_table[(uint16_t)((uint16_t)p[0] - sigma0)];
+			const SldEntry *e1 = &sld_table[(uint16_t)((uint16_t)p[1] - sigma1)];
+			sigma0 = (uint16_t)(sigma0 + (uint16_t)e0->step);
+			sigma1 = (uint16_t)(sigma1 + (uint16_t)e1->step);
+			*o++ = (unsigned char)((e0->code << 4) | e1->code);
+			p += 2;
+		}
+		return;
+	}
+
+	if(channels == 1){
+		uint16_t sigma0 = 0;
+		for(cnt = 0; cnt < frames; cnt++){
+			const SldEntry *e0 = &sld_table[(uint16_t)((uint16_t)p[0] - sigma0)];
+			sigma0 = (uint16_t)(sigma0 + (uint16_t)e0->step);
+			*o++ = (unsigned char)((e0->code << 4) | e0->code);
+			p += 1;
+		}
+		return;
+	}
+
+	{
+		uint16_t sigma[7] = {0, 0, 0, 0, 0, 0, 0};
+		int ch;
+		for(cnt = 0; cnt < frames; cnt++){
+			for(ch = 0; ch < channels; ch += 2){
+				const SldEntry *e0 = &sld_table[(uint16_t)((uint16_t)p[ch] - sigma[ch])];
+				unsigned char high_nibble = e0->code;
+				unsigned char low_nibble = high_nibble;
+				sigma[ch] = (uint16_t)(sigma[ch] + (uint16_t)e0->step);
+				if(ch + 1 < channels){
+					const SldEntry *e1 = &sld_table[(uint16_t)((uint16_t)p[ch + 1] - sigma[ch + 1])];
+					low_nibble = e1->code;
+					sigma[ch + 1] = (uint16_t)(sigma[ch + 1] + (uint16_t)e1->step);
+				}
+				*o++ = (unsigned char)((high_nibble << 4) | low_nibble);
+			}
+			p += channels;
+		}
+	}
+}
+
 int main(int argc, char *argv[])
 {
 	SNDFILE *snd;
 	SF_INFO sfinfo_rd;
-	signed short *sigma;
 	unsigned char *output;
 	signed short *input;
-	sf_count_t cnt;
-	int ch;
 	size_t frame_stride;
 	size_t input_samples;
 	size_t output_bytes;
-	size_t encoded_idx;
 	uint32_t output_bytes32;
 
 	if(argc != 3){
@@ -270,13 +351,11 @@ int main(int argc, char *argv[])
 
 		input = (signed short *)malloc(sizeof(signed short) * input_samples);
 		output = (unsigned char *)malloc(sizeof(unsigned char) * output_bytes);
-		sigma = (signed short *)malloc(sizeof(signed short) * (size_t)sfinfo_rd.channels);
 
-		if(input == NULL || output == NULL || sigma == NULL){
+		if(input == NULL || output == NULL){
 			fprintf(stderr, "Memory allocation failed.\n");
 			free(input);
 			free(output);
-			free(sigma);
 			sf_close(snd);
 			exit(1);
 		}
@@ -285,42 +364,11 @@ int main(int argc, char *argv[])
 			fprintf(stderr, "Failed to read input samples.\n");
 			free(input);
 			free(output);
-			free(sigma);
 			sf_close(snd);
 			exit(1);
 		}
-		memset(sigma, 0, sizeof(signed short) * (size_t)sfinfo_rd.channels);
-
-		for(cnt = 0; cnt < sfinfo_rd.frames; cnt++){
-			for(ch = 0; ch < sfinfo_rd.channels; ch += 2){
-				unsigned char high_nibble;
-				unsigned char low_nibble;
-				signed short delta0;
-				signed short delta1;
-				signed short sample0;
-				signed short sample1;
-				signed short step0;
-				signed short step1;
-
-				sample0 = input[(size_t)cnt * (size_t)sfinfo_rd.channels + (size_t)ch];
-				delta0 = (signed short)(sample0 - sigma[ch]);
-				step0 = (signed short)tableconv(delta0);
-				high_nibble = (unsigned char)tableconv2(delta0) & 0x0F;
-				sigma[ch] = (signed short)chkrng((short)(sigma[ch] + step0));
-
-				low_nibble = high_nibble;
-				if(ch + 1 < sfinfo_rd.channels){
-					sample1 = input[(size_t)cnt * (size_t)sfinfo_rd.channels + (size_t)(ch + 1)];
-					delta1 = (signed short)(sample1 - sigma[ch + 1]);
-					step1 = (signed short)tableconv(delta1);
-					low_nibble = (unsigned char)tableconv2(delta1) & 0x0F;
-					sigma[ch + 1] = (signed short)chkrng((short)(sigma[ch + 1] + step1));
-				}
-
-				encoded_idx = (size_t)cnt * frame_stride + (size_t)(ch / 2);
-				output[encoded_idx] = (unsigned char)((high_nibble << 4) | low_nibble);
-			}
-		}
+		build_sld_table();
+		encode_samples(input, output, sfinfo_rd.frames, sfinfo_rd.channels);
 	}
 	else{
 		fprintf(stderr, "Non 16-bit un-compressed wave !\n");
@@ -332,8 +380,7 @@ int main(int argc, char *argv[])
 	{
 		free(input);
 		free(output);
-		free(sigma);
-		sf_close(snd);
+			sf_close(snd);
 		exit(1);
 	}
 
@@ -341,7 +388,6 @@ int main(int argc, char *argv[])
 
 	free(input);
 	free(output);
-	free(sigma);
 	sf_close(snd);
 
 	return 0;
